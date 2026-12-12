@@ -3,27 +3,36 @@
 
   const state = {
     selectedCategory: "すべて",
+    checkedQuestionIds: new Set(), // ホーム画面でチェックされた問題ID
+    batchQueue: [],                // まとめて演習のキュー: [{ question, subsetIds }]
+    batchIndex: 0,                 // 現在の問題インデックス
+    batchResults: [],              // まとめて演習の採点結果配列
     currentQuestion: null,
-    activeSubsetIds: null, // 間違えた問題だけリトライ時に絞り込むID配列
-    placements: {},        // matching: { slotId: cardId } / categorize: { cardId: groupId }
-    poolOrder: [],         // シャッフル済みカードID一覧
-    selectedCardId: null,  // タップ選択中のカードID
-    draggingCardId: null,  // ドラッグ中のカードID
-    checked: false,        // 採点済みフラグ
-    wrongIds: []           // 直近の採点で不正解だったID一覧
+    activeSubsetIds: null,         // 間違えた問題だけリトライ時に絞り込むID配列
+    placements: {},                // matching: { slotId: cardId } / categorize: { cardId: groupId }
+    poolOrder: [],                 // シャッフル済みカードID一覧
+    selectedCardId: null,          // タップ選択中のカードID
+    draggingCardId: null,          // ドラッグ中のカードID
+    checked: false,                // 採点済みフラグ
+    wrongIds: []                   // 直近の採点で不正解だったID一覧
   };
 
   // DOM Elements
   const viewHome = document.getElementById("view-home");
   const viewQuiz = document.getElementById("view-quiz");
+  const viewBatchSummary = document.getElementById("view-batch-summary");
   const viewHistory = document.getElementById("view-history");
 
   const statTotalSets = document.getElementById("stat-total-sets");
   const statStudiedSets = document.getElementById("stat-studied-sets");
   const statLastDate = document.getElementById("stat-last-date");
   const categoryFilters = document.getElementById("category-filters");
+  const selectionCountLabel = document.getElementById("selection-count-label");
+  const batchStartBar = document.getElementById("batch-start-bar");
+  const batchSelectedNum = document.getElementById("batch-selected-num");
   const questionList = document.getElementById("question-list");
 
+  const quizBatchBadge = document.getElementById("quiz-batch-badge");
   const quizCategory = document.getElementById("quiz-category");
   const quizTypeBadge = document.getElementById("quiz-type-badge");
   const quizRetryBadge = document.getElementById("quiz-retry-badge");
@@ -35,8 +44,15 @@
   const resultEmoji = document.getElementById("result-emoji");
   const resultScoreText = document.getElementById("result-score-text");
   const resultDateText = document.getElementById("result-date-text");
+  const btnNextBatch = document.getElementById("btn-next-batch");
   const btnRetryWrong = document.getElementById("btn-retry-wrong");
   const btnRetryAll = document.getElementById("btn-retry-all");
+
+  const summaryEmoji = document.getElementById("summary-emoji");
+  const summaryTotalScore = document.getElementById("summary-total-score");
+  const summaryDate = document.getElementById("summary-date");
+  const btnBatchRetryWrong = document.getElementById("btn-batch-retry-wrong");
+  const summaryDetailList = document.getElementById("summary-detail-list");
 
   const cardPool = document.getElementById("card-pool");
   const poolCount = document.getElementById("pool-count");
@@ -133,8 +149,29 @@
   function showView(name) {
     viewHome.classList.toggle("hidden", name !== "home");
     viewQuiz.classList.toggle("hidden", name !== "quiz");
+    viewBatchSummary.classList.toggle("hidden", name !== "batch-summary");
     viewHistory.classList.toggle("hidden", name !== "history");
     window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  function isBatchMode() {
+    return state.batchQueue.length > 0;
+  }
+
+  function updateBatchSelectionUI() {
+    const count = state.checkedQuestionIds.size;
+    batchSelectedNum.textContent = String(count);
+    batchStartBar.classList.toggle("hidden", count === 0);
+    selectionCountLabel.textContent = count > 0
+      ? `${count} テーマを選択中（チェックを外すと解除）`
+      : "チェックした問題をまとめて演習できます";
+  }
+
+  function getFilteredQuestions() {
+    const data = getData();
+    return state.selectedCategory === "すべて"
+      ? data
+      : data.filter((q) => q.category === state.selectedCategory);
   }
 
   // Home View
@@ -167,23 +204,28 @@
     });
 
     // Question Cards
-    const filtered = state.selectedCategory === "すべて"
-      ? data
-      : data.filter((q) => q.category === state.selectedCategory);
+    const filtered = getFilteredQuestions();
 
     questionList.innerHTML = "";
     filtered.forEach((q) => {
       const record = history.byQuestion[q.id];
       const itemCount = q.type === "matching" ? q.pairs.length : q.items.length;
       const typeLabel = q.type === "matching" ? "1対1マッチング" : "グループ振り分け";
+      const isChecked = state.checkedQuestionIds.has(q.id);
 
-      const card = document.createElement("button");
-      card.type = "button";
-      card.className = "question-card";
+      const card = document.createElement("div");
+      card.className = `question-card ${isChecked ? "is-checked" : ""}`;
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
       card.innerHTML = `
-        <div class="qcard-badges">
-          <span class="badge badge-category">${escapeHtml(q.category)}</span>
-          <span class="badge badge-type">${typeLabel}（${itemCount}問）</span>
+        <div class="qcard-top">
+          <div class="qcard-badges">
+            <span class="badge badge-category">${escapeHtml(q.category)}</span>
+            <span class="badge badge-type">${typeLabel}（${itemCount}問）</span>
+          </div>
+          <label class="qcard-checkbox-label" title="まとめて演習に追加">
+            <input type="checkbox" class="qcard-checkbox" ${isChecked ? "checked" : ""} aria-label="${escapeHtml(q.title)}を選択" />
+          </label>
         </div>
         <h2 class="qcard-title">${escapeHtml(q.title)}</h2>
         <div class="qcard-meta">
@@ -193,11 +235,104 @@
           </span>
         </div>
       `;
-      card.addEventListener("click", () => startQuiz(q, null));
+
+      const checkboxLabel = card.querySelector(".qcard-checkbox-label");
+      const checkbox = card.querySelector(".qcard-checkbox");
+
+      checkboxLabel.addEventListener("click", (e) => {
+        e.stopPropagation();
+      });
+
+      checkbox.addEventListener("change", (e) => {
+        e.stopPropagation();
+        if (checkbox.checked) {
+          state.checkedQuestionIds.add(q.id);
+        } else {
+          state.checkedQuestionIds.delete(q.id);
+        }
+        card.classList.toggle("is-checked", checkbox.checked);
+        updateBatchSelectionUI();
+      });
+
+      card.addEventListener("click", () => {
+        state.batchQueue = [];
+        state.batchIndex = 0;
+        state.batchResults = [];
+        startQuiz(q, null);
+      });
+
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          state.batchQueue = [];
+          state.batchIndex = 0;
+          state.batchResults = [];
+          startQuiz(q, null);
+        }
+      });
+
       questionList.appendChild(card);
     });
 
+    updateBatchSelectionUI();
     showView("home");
+  }
+
+  // Batch Mode Setup
+  function startBatchQuiz(queueItems) {
+    if (!queueItems || queueItems.length === 0) return;
+    state.batchQueue = queueItems;
+    state.batchIndex = 0;
+    state.batchResults = [];
+    const first = state.batchQueue[0];
+    startQuiz(first.question, first.subsetIds || null);
+  }
+
+  function advanceBatch() {
+    if (state.batchIndex + 1 < state.batchQueue.length) {
+      state.batchIndex += 1;
+      const next = state.batchQueue[state.batchIndex];
+      startQuiz(next.question, next.subsetIds || null);
+    } else {
+      renderBatchSummary();
+    }
+  }
+
+  function renderBatchSummary() {
+    const totalCorrect = state.batchResults.reduce((sum, r) => sum + r.correct, 0);
+    const totalQuestions = state.batchResults.reduce((sum, r) => sum + r.total, 0);
+    const overallPercent = totalQuestions > 0 ? Math.round((totalCorrect / totalQuestions) * 100) : 0;
+    const wrongQueue = state.batchResults
+      .filter((r) => r.wrongIds.length > 0)
+      .map((r) => ({ question: r.question, subsetIds: [...r.wrongIds] }));
+
+    summaryEmoji.textContent = overallPercent === 100 ? "🎉" : "📝";
+    summaryTotalScore.textContent = `総合スコア: ${totalCorrect} / ${totalQuestions} 問正解（${overallPercent}%）`;
+    summaryDate.textContent = `学習日時: ${formatDateTime(new Date())}（全 ${state.batchResults.length} テーマ）`;
+
+    btnBatchRetryWrong.classList.toggle("hidden", wrongQueue.length === 0);
+    if (wrongQueue.length > 0) {
+      const totalWrongCount = wrongQueue.reduce((sum, item) => sum + item.subsetIds.length, 0);
+      btnBatchRetryWrong.textContent = `間違えた ${totalWrongCount} 問だけまとめて復習`;
+    }
+
+    summaryDetailList.innerHTML = "";
+    state.batchResults.forEach((r) => {
+      const item = document.createElement("div");
+      item.className = "history-item";
+      item.innerHTML = `
+        <div>
+          <div class="history-item-title">${escapeHtml(r.question.title)}</div>
+          <div class="history-item-meta">${escapeHtml(r.question.category)}</div>
+        </div>
+        <div class="history-score-pill ${r.percent === 100 ? "perfect" : ""}">
+          ${r.correct}/${r.total} (${r.percent}%)
+        </div>
+      `;
+      summaryDetailList.appendChild(item);
+    });
+
+    showView("batch-summary");
   }
 
   // Quiz Setup
@@ -297,6 +432,13 @@
     const history = loadHistory();
     const record = history.byQuestion[q.id];
 
+    if (isBatchMode()) {
+      quizBatchBadge.textContent = `まとめて演習 ${state.batchIndex + 1} / ${state.batchQueue.length}`;
+      quizBatchBadge.classList.remove("hidden");
+    } else {
+      quizBatchBadge.classList.add("hidden");
+    }
+
     quizCategory.textContent = q.category;
     quizTypeBadge.textContent = q.type === "matching" ? "1対1マッチング" : "グループ振り分け";
     quizRetryBadge.classList.toggle("hidden", !state.activeSubsetIds);
@@ -307,6 +449,7 @@
       : "最終学習: まだありません";
 
     resultBanner.classList.add("hidden");
+    btnNextBatch.classList.add("hidden");
     btnCheck.disabled = false;
     btnCheck.textContent = "答え合わせ";
 
@@ -629,6 +772,23 @@
 
     const saved = saveAttempt(q, correct, total, Boolean(state.activeSubsetIds));
 
+    // Record batch result (overwrite if retried on the same step)
+    if (isBatchMode()) {
+      state.batchResults[state.batchIndex] = {
+        question: q,
+        correct,
+        total,
+        percent: saved.percent,
+        wrongIds: [...wrongIds]
+      };
+      btnNextBatch.classList.remove("hidden");
+      btnNextBatch.textContent = state.batchIndex + 1 < state.batchQueue.length
+        ? "次の問題へ →"
+        : "まとめ結果を見る →";
+    } else {
+      btnNextBatch.classList.add("hidden");
+    }
+
     // Update UI
     resultBanner.classList.remove("hidden", "is-perfect", "is-partial");
     const isPerfect = correct === total;
@@ -724,6 +884,43 @@
   document.getElementById("btn-back-home").addEventListener("click", renderHome);
   document.getElementById("btn-history").addEventListener("click", renderHistory);
   document.getElementById("btn-history-back").addEventListener("click", renderHome);
+  document.getElementById("btn-summary-home").addEventListener("click", renderHome);
+  document.getElementById("btn-batch-finish").addEventListener("click", renderHome);
+
+  document.getElementById("btn-select-all").addEventListener("click", () => {
+    getFilteredQuestions().forEach((q) => state.checkedQuestionIds.add(q.id));
+    renderHome();
+  });
+
+  document.getElementById("btn-deselect-all").addEventListener("click", () => {
+    getFilteredQuestions().forEach((q) => state.checkedQuestionIds.delete(q.id));
+    renderHome();
+  });
+
+  document.getElementById("btn-start-batch").addEventListener("click", () => {
+    const data = getData();
+    const queue = data
+      .filter((q) => state.checkedQuestionIds.has(q.id))
+      .map((q) => ({ question: q, subsetIds: null }));
+    startBatchQuiz(queue);
+  });
+
+  btnNextBatch.addEventListener("click", advanceBatch);
+
+  btnBatchRetryWrong.addEventListener("click", () => {
+    const wrongQueue = state.batchResults
+      .filter((r) => r.wrongIds.length > 0)
+      .map((r) => ({ question: r.question, subsetIds: [...r.wrongIds] }));
+    startBatchQuiz(wrongQueue);
+  });
+
+  document.getElementById("btn-batch-retry-all").addEventListener("click", () => {
+    const retryQueue = state.batchQueue.map((item) => ({
+      question: item.question,
+      subsetIds: null
+    }));
+    startBatchQuiz(retryQueue);
+  });
 
   document.getElementById("btn-clear-history").addEventListener("click", () => {
     if (confirm("学習履歴をすべて削除しますか？")) {
